@@ -71,3 +71,78 @@
 .segment-mode-control{display:flex;align-items:center;gap:4px;min-width:0}.segment-mode-select{max-width:150px;border:1px solid #d8e2dc;border-radius:8px;background:#fff;padding:5px 24px 5px 7px;color:#35594a;font:700 10px/1.2 'DM Sans','Noto Sans JP',sans-serif}.segment-mode-select:focus{outline:2px solid rgba(22,115,79,.18);border-color:var(--green)}@media(max-width:760px){.segment-mode-control{order:2}.segment-mode-select{max-width:130px;font-size:10px}.travel-segment .travel-primary-stat,.travel-segment .travel-secondary-stat{font-size:10px}}
 .segment-mode-control{position:relative;flex:0 0 auto}.segment-mode-button{width:34px;height:34px;border:1px solid #d8e2dc;border-radius:10px;background:#fff;display:grid;place-items:center;font-size:18px;line-height:1;box-shadow:0 2px 6px rgba(22,49,39,.05)}.segment-mode-button:hover,.segment-mode-button[aria-expanded="true"]{border-color:#82b69a;background:#edf6f0}.segment-mode-menu{position:absolute;left:0;top:40px;z-index:60;width:190px;padding:6px;display:grid;grid-template-columns:1fr 1fr;gap:4px;border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:0 12px 30px rgba(22,49,39,.18)}.segment-mode-menu.hidden{display:none}.segment-mode-option{display:flex;align-items:center;gap:6px;padding:8px;border-radius:8px;background:transparent;color:var(--ink);text-align:left;font-size:10px;font-weight:700}.segment-mode-option span{font-size:15px}.segment-mode-option:hover{background:#f1f6f2}.segment-mode-option.active{background:#e1f0e6;color:var(--green)}@media(min-width:761px){.segment-mode-select{display:none}}@media(max-width:760px){.segment-mode-button,.segment-mode-menu{display:none!important}.segment-mode-select{display:block}}
 .itinerary-head-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}.schedule-title-button{display:block;width:100%;padding:0;background:transparent;color:var(--ink);font-size:15px;font-weight:700;line-height:1.45;text-align:left}.schedule-title-button:hover{color:var(--green);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:4px}.lodging-deadline{display:inline-block!important;width:max-content;padding:3px 7px;border-radius:8px;background:#edf5ef;color:var(--green)!important;font-size:10px!important;font-weight:700}.lodging-time-fields{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}@media(max-width:760px){.itinerary-head-actions{gap:4px}.itinerary-head-actions .text-btn{font-size:11px!important}.schedule-title-button{font-size:17px}.lodging-time-fields{grid-template-columns:1fr}.lodging-time-fields .field-label{margin-top:8px}}
+/* Responsive safety: titles keep their width; travel cards provide the separation. */
+.item-body,.map-head>div,.section-head>div{min-width:0}
+.schedule-title-button,.address-link,.map-head strong{overflow-wrap:anywhere}
+.lodging-deadline{max-width:100%;width:fit-content;white-space:normal}
+.travel-segment{flex-wrap:wrap;gap:8px;isolation:isolate}
+.travel-segment:has(.segment-mode-button[aria-expanded="true"]){z-index:65}
+.segment-mode-menu{width:240px;max-width:calc(100vw - 48px);grid-template-columns:1fr}
+.segment-mode-option{font-size:12px;min-height:36px;white-space:normal}
+.modal{z-index:1000;overflow-y:auto}
+.modal-card{max-height:calc(100dvh - 40px);overflow-y:auto}
+.lodging-time-fields{grid-template-columns:repeat(3,minmax(0,1fr))}
+.lodging-time-fields input{min-width:0}
+@media(max-width:760px){
+  .bottom-grid .item{grid-template-columns:42px 26px minmax(0,1fr)!important;gap:8px}
+  .bottom-grid .item .item-actions{grid-column:3!important;grid-row:2!important;flex-direction:row;flex-wrap:wrap;width:100%;justify-content:flex-end}
+  .travel-segment{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center}
+  .travel-journey{grid-column:1;flex-direction:row;flex-wrap:wrap;gap:4px}
+  .travel-journey .travel-arrow{transform:none;margin:0}
+  .segment-mode-control{grid-column:1;grid-row:2}
+  .segment-mode-select{width:100%;max-width:100%;min-height:36px;font-size:12px}
+  .travel-segment .travel-primary-stat,.travel-segment .travel-secondary-stat{grid-column:1;font-size:12px;overflow-wrap:anywhere}
+  .segment-navigation{grid-column:2;grid-row:1 / span 4;margin:0}
+  .itinerary-panel>.section-head{align-items:flex-start;gap:10px;flex-wrap:wrap}
+  .itinerary-head-actions{justify-content:flex-start}
+  .lodging-time-fields{grid-template-columns:1fr}
+  .trip-card{flex-wrap:wrap;gap:12px}
+  .modal-card{padding:22px 18px}
+}
+.segment-mode-menu{overflow-y:auto;overscroll-behavior:contain}
+/* Planning controls and review stay separate from the saved itinerary. */
+.planner-panel{margin:20px 0;padding:22px;border:1px solid #cce0d2;border-radius:20px;background:#eef7f0;min-width:0}
+.planner-panel h2{font-size:20px;line-height:1.5;margin:7px 0}
+.planner-panel p{font-size:13px;line-height:1.7;margin:8px 0}
+.planner-settings{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:18px 0}
+.planner-settings>label{font-size:12px;color:#35594b;display:grid;gap:7px;min-width:0}
+.planner-buttons{display:flex;gap:10px;flex-wrap:wrap}
+.planner-status{color:var(--green);min-height:22px}
+.visit-condition{display:grid;gap:7px;margin-top:10px}
+.visit-condition>label{display:grid;gap:5px;font-size:11px;color:var(--muted)}
+.visit-condition select{min-width:0;max-width:100%;width:100%;border:1px solid var(--line);border-radius:8px;background:white;color:var(--ink);padding:8px;font:inherit}
+.planner-place-flags{display:flex;gap:8px;flex-wrap:wrap;font-size:11px}
+.planner-place-flags label{display:flex;align-items:center;gap:3px;line-height:1.6}
+.place-details{font-size:11px;margin-top:8px;padding:5px 0}
+.closed-weekdays{border:1px solid var(--line);border-radius:10px;margin:14px 0;padding:10px;display:flex;gap:10px;flex-wrap:wrap;font-size:12px}
+.closed-weekdays legend{font-size:12px;color:var(--muted)}
+.closed-weekdays label{display:flex;align-items:center;gap:3px}
+.ai-plan-card{max-width:860px;padding:26px;max-height:calc(100dvh - 40px)}
+.ai-plan-card h2{padding-right:35px}
+.ai-plan-map{height:230px;border-radius:12px;overflow:hidden;margin-top:12px;position:relative;z-index:0;background:#e8eee9}
+.ai-entry{padding:14px 0}
+.ai-entry-heading{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap;line-height:1.6}
+.ai-entry-heading strong{color:var(--green);font-size:13px;font-variant-numeric:tabular-nums}
+.ai-entry-heading b{font-size:16px;overflow-wrap:anywhere}
+.ai-entry p,.ai-excluded p{font-size:12px;line-height:1.7;margin:5px 0}
+.ai-entry .travel-segment{margin:0 0 12px;transform:none;white-space:normal;line-height:1.7;font-size:12px;display:block}
+.ai-entry .travel-segment small{display:block;white-space:normal;font-size:11px}
+.ai-excluded{padding:10px 12px;border-radius:10px;margin:7px 0;background:#faf2e8}
+.ai-excluded b{font-size:14px;overflow-wrap:anywhere}
+#aiPlanWarnings{white-space:pre-line}
+.ai-origin{padding:10px;border-radius:10px;background:#e4f2e8;font-size:13px;font-weight:700}
+.ai-plan-card .form-error:empty{display:none}
+.ai-plan-card .proposal-actions{margin-top:20px;flex-wrap:wrap}
+.ai-plan-card .proposal-actions button{flex:1 1 180px}
+@media(max-width:760px){
+ .planner-panel{order:3;margin:0 0 14px;padding:18px}
+ .planner-panel h2{font-size:18px}
+ .planner-settings{grid-template-columns:1fr;gap:10px}
+ .planner-buttons{flex-direction:column}
+ .planner-buttons button{min-height:44px}
+ .places-head-actions{flex-wrap:wrap;flex-direction:row;align-items:center}
+ .bottom-grid>.places>.section-head{flex-wrap:wrap;gap:10px}
+ .ai-plan-card{padding:24px 16px}
+ .ai-plan-map{height:190px}
+ .ai-plan-card .proposal-actions{flex-direction:column}
+}

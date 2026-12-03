@@ -91,8 +91,49 @@ if (!tripRecords.length) {
   dayRoutes = clone(selected.dayRoutes || defaultDayRoutes);
 }
 
+let plannerUndo = clone(tripRecords.find(record => record.id === activeTripId)?.plannerUndo || null);
+let editingPlaceId = null;
+let aiProposal = null;
+let aiProposalSnapshot = null;
+let aiProposalTripId = null;
+let aiPreviewMap = null;
+let aiPreviewLayers = null;
+let aiPreviewSequence = 0;
+let aiGenerating = false;
+const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+function ensurePlannerData() {
+  if (!localStorage.getItem('tripflow-before-planner-v1')) {
+    // One copy of all existing records; never overwrite this migration backup.
+    localStorage.setItem('tripflow-before-planner-v1', JSON.stringify({ tripRecords, activeTripId, current: { trip, schedule, wishPlaces, placeLibrary, dayRoutes } }));
+  }
+  wishPlaces = wishPlaces.map(TripPlanner.migratePlace);
+  trip.plannerPreferences ||= { pace: 'standard', optimize: 'balanced', mode: 'walking' };
+  trip.schemaVersion = Math.max(3, trip.schemaVersion || 0);
+}
+function planningSnapshot() {
+  return clone({ trip, schedule, wishPlaces, dayRoutes, placeLibrary });
+}
+function commitPlannerState() {
+  const snapshot = currentTripSnapshot();
+  const next = tripRecords.map(record => record.id === activeTripId ? snapshot : record);
+  if (!next.some(record => record.id === activeTripId)) next.push(snapshot);
+  localStorage.setItem('tripflow-trips', JSON.stringify(next));
+  tripRecords = next;
+}
+function planningFingerprint() { return JSON.stringify(planningSnapshot()); }
+function renderPlannerSettings() {
+  document.querySelector('#plannerPace').value = trip.plannerPreferences?.pace || 'standard';
+  document.querySelector('#plannerOptimize').value = trip.plannerPreferences?.optimize || 'balanced';
+  document.querySelector('#plannerMode').value = trip.plannerPreferences?.mode || 'walking';
+  const scope = document.querySelector('#plannerScope');
+  const previous = scope.value;
+  scope.innerHTML = '<option value="all">旅行全体</option>' + tripDates().map((date, day) => `<option value="${day}">${displayDate(date)}だけ</option>`).join('');
+  scope.value = [...scope.options].some(option => option.value === previous) ? previous : 'all';
+  document.querySelector('#undoAIPlan').disabled = !plannerUndo;
+}
+
 function currentTripSnapshot() {
-  return { id: activeTripId, trip: clone(trip), schedule: clone(schedule), wishPlaces: clone(wishPlaces), placeLibrary: clone(placeLibrary), dayRoutes: clone(dayRoutes), updatedAt: new Date().toISOString() };
+  return { id: activeTripId, trip: clone(trip), schedule: clone(schedule), wishPlaces: clone(wishPlaces), placeLibrary: clone(placeLibrary), dayRoutes: clone(dayRoutes), plannerUndo: clone(plannerUndo), updatedAt: new Date().toISOString() };
 }
 
 function persistTripCollection() {
@@ -293,6 +334,7 @@ function renderTripInfo() {
 
 function selectDay(day) {
   const dates = tripDates();
+  syncLodgingSchedules();
   activeDay = Math.min(day, dates.length - 1);
   document.querySelectorAll('.day').forEach(button => button.classList.toggle('active', Number(button.dataset.day) === activeDay));
   document.querySelector('#itineraryDate').textContent = displayDate(dates[activeDay]);
@@ -320,10 +362,7 @@ function renderDaysNav() {
 function addWishPlace(index, targetDay = null) {
   const place = wishPlaces[index];
   if (Number.isInteger(targetDay)) place.visitDate = isoDate(tripDates()[targetDay]);
-  if (!place.visitDate) {
-    showSaved('訪問日を選んでください');
-    return;
-  }
+  if (!Number.isInteger(targetDay)) place.visitDate = ['fixed', 'prefer'].includes(place.visitRule) && place.conditionDate ? place.conditionDate : isoDate(tripDates()[activeDay]);
   const day = tripDates().findIndex(date => isoDate(date) === place.visitDate);
   if (day < 0) return;
   place.added = true;
@@ -332,8 +371,10 @@ function addWishPlace(index, targetDay = null) {
   if (existingPoint) existingPoint.id = place.id;
   else if (Number.isFinite(place.lat) && Number.isFinite(place.lng)) route.points.push({ id: place.id, name: place.name, lat: place.lat, lng: place.lng });
   if (!schedule.some(item => item.id === place.id && item.day === day)) {
-    schedule.push({ id: place.id, day, time: '未定', title: place.name, purpose: '観光', location: place.name, address: '', duration: place.duration, meta: `優先度：${'★'.repeat(priorityValue(place.priority))}${'☆'.repeat(5 - priorityValue(place.priority))}`, done: false });
+    schedule.push({ id: place.id, day, time: '未定', title: place.name, purpose: '観光', location: place.name, address: place.address || '', duration: place.duration, meta: `優先度：${'★'.repeat(priorityValue(place.priority))}${'☆'.repeat(5 - priorityValue(place.priority))}`, done: false });
   }
+  syncLodgingSchedules();
+  updateMapOrder(day);
   save();
   renderPlaces();
   if (activeDay === day) { renderTimeline(); renderMap(day); }
@@ -395,8 +436,8 @@ function renderPlaces() {
   const placesPanel = document.querySelector('.places');
   placesPanel.classList.toggle('editing', editingPlaces);
   document.querySelector('#editPlacesBtn').textContent = editingPlaces ? '完了' : 'リストを編集';
-  document.querySelector('#addPlaceBtn').classList.toggle('hidden', !editingPlaces);
-  document.querySelector('#placesList').innerHTML = wishPlaces.length ? wishPlaces.map((place, index) => { const priority = priorityValue(place.priority); return `<div class="place-row" draggable="${!editingPlaces}" data-place-index="${index}"><div class="place-drag-handle" aria-hidden="true">⋮⋮</div><div class="place-img ${place.id === 'churaumi' ? 'chura-img' : place.id === 'shurijo' ? 'castle-img' : ''}">${place.icon || '📍'}</div><div class="place-main"><div class="place-title-row"><b>${place.name}</b>${!editingPlaces ? `<button class="favorite-btn ${isFavorite(place.id) ? 'active' : ''}" data-place-favorite="${index}" aria-label="お気に入り${isFavorite(place.id) ? 'を解除' : 'に追加'}">♥</button>` : ''}</div><div class="star-rating list-star-rating" role="radiogroup" aria-label="${place.name}の優先度">${[1,2,3,4,5].map(value => `<button type="button" data-priority-index="${index}" data-value="${value}" class="${value <= priority ? 'filled' : ''}" aria-label="優先度${value}" aria-checked="${value === priority}">${value <= priority ? '★' : '☆'}</button>`).join('')}<span>${priority}/5</span></div><span class="place-duration">目安の所要時間：${place.duration}</span><label class="visit-date-label">訪問日<select class="wish-date" data-index="${index}"><option value="">未定</option>${dates.map(date => `<option value="${isoDate(date)}" ${place.visitDate === isoDate(date) ? 'selected' : ''}>${displayDate(date)}</option>`).join('')}</select></label></div>${editingPlaces ? `<button class="delete-place" data-index="${index}" aria-label="${place.name}を削除" title="削除">🗑</button>` : `<button class="small-btn add-place" data-index="${index}">${place.added ? '追加済み' : '追加'}</button>`}</div>`; }).join('') : '<div class="empty-state">行きたい場所はまだありません。「＋ 場所を追加」から登録できます。</div>';
+  document.querySelector('#addPlaceBtn').classList.remove('hidden');
+  document.querySelector('#placesList').innerHTML = wishPlaces.length ? wishPlaces.map((place, index) => { const priority = priorityValue(place.priority); return `<div class="place-row" draggable="${!editingPlaces}" data-place-index="${index}"><div class="place-drag-handle" aria-hidden="true">⋮⋮</div><div class="place-img ${place.id === 'churaumi' ? 'chura-img' : place.id === 'shurijo' ? 'castle-img' : ''}">${place.icon || '📍'}</div><div class="place-main"><div class="place-title-row"><b>${place.name}</b>${!editingPlaces ? `<button class="favorite-btn ${isFavorite(place.id) ? 'active' : ''}" data-place-favorite="${index}" aria-label="お気に入り${isFavorite(place.id) ? 'を解除' : 'に追加'}">♥</button>` : ''}</div><div class="star-rating list-star-rating" role="radiogroup" aria-label="${place.name}の優先度">${[1,2,3,4,5].map(value => `<button type="button" data-priority-index="${index}" data-value="${value}" class="${value <= priority ? 'filled' : ''}" aria-label="優先度${value}" aria-checked="${value === priority}">${value <= priority ? '★' : '☆'}</button>`).join('')}<span>${priority}/5</span></div><span class="place-duration">目安の所要時間：${place.duration}</span>${renderVisitCondition(place, index)}<button class="text-btn place-details" data-place-details="${index}">情報を編集</button>${place.address ? `<span>${escapeHTML(place.address)}</span>` : ''}</div>${editingPlaces ? `<button class="delete-place" data-index="${index}" aria-label="${place.name}を削除" title="削除">🗑</button>` : `<button class="small-btn add-place" data-index="${index}">${place.added ? '追加済み' : '追加'}</button>`}</div>`; }).join('') : '<div class="empty-state">行きたい場所はまだありません。「＋ 場所を追加」から登録できます。</div>';
   document.querySelectorAll('[data-priority-index]').forEach(button => button.onclick = event => {
     event.stopPropagation();
     const index = Number(button.dataset.priorityIndex);
@@ -405,7 +446,19 @@ function renderPlaces() {
     renderPlaces();
     showSaved(`優先度を${button.dataset.value}に変更しました`);
   });
-  document.querySelectorAll('.wish-date').forEach(select => select.onchange = () => { const index = Number(select.dataset.index); wishPlaces[index].visitDate = select.value; wishPlaces[index].added = false; save(); renderPlaces(); });
+  document.querySelectorAll('.wish-rule').forEach(select => select.onchange = () => {
+    const place = wishPlaces[Number(select.dataset.index)];
+    place.visitRule = select.value;
+    if (place.visitRule === 'auto') place.conditionDate = '';
+    save(); renderPlaces();
+  });
+  document.querySelectorAll('.wish-condition-date').forEach(select => select.onchange = () => {
+    const place = wishPlaces[Number(select.dataset.index)];
+    place.conditionDate = select.value;
+    save();
+  });
+  document.querySelectorAll('[data-place-details]').forEach(button => button.onclick = () => openWishPlaceEditor(wishPlaces[Number(button.dataset.placeDetails)].id));
+  document.querySelectorAll('[data-planner-flag]').forEach(input => input.onchange = () => { wishPlaces[Number(input.dataset.index)][input.dataset.plannerFlag] = input.checked; save(); });
   document.querySelectorAll('.add-place').forEach(button => button.onclick = () => addWishPlace(Number(button.dataset.index)));
   document.querySelectorAll('[data-place-favorite]').forEach(button => button.onclick = event => { event.stopPropagation(); toggleFavorite(wishPlaces[Number(button.dataset.placeFavorite)]); });
   document.querySelectorAll('.delete-place').forEach(button => button.onclick = () => {
@@ -488,16 +541,19 @@ function segmentGoogleMapsUrl(previous, current) {
 
 function routePointKey(point) { return point?.id || point?.name || ''; }
 function segmentKey(from, to) { return `${routePointKey(from)}::${routePointKey(to)}`; }
-function effectiveSegmentMode(route, from, to) { return route?.segmentModes?.[segmentKey(from, to)] || route?.mode || ''; }
+function effectiveSegmentMode(route, from, to) {
+  const value = route?.segmentModes?.[segmentKey(from, to)];
+  return value === 'review' ? '' : value || route?.mode || '';
+}
 function segmentModeOptions(route, from, to) {
   const selected = route?.segmentModes?.[segmentKey(from, to)] || '';
   const defaultLabel = { driving: '車・レンタカー', taxi: 'タクシー', train: '電車', bus: 'バス', ferry: '船', walking: '徒歩', bicycling: '自転車' }[route?.mode] || '未設定';
-  const options = [['', `一日の設定（${defaultLabel}）`], ['driving', '車・レンタカー'], ['taxi', 'タクシー'], ['train', '電車'], ['bus', 'バス'], ['ferry', '船'], ['walking', '徒歩'], ['bicycling', '自転車']];
+  const options = [['review', '要確認'], ['', `一日の設定（${defaultLabel}）`], ['driving', '車・レンタカー'], ['taxi', 'タクシー'], ['train', '電車'], ['bus', 'バス'], ['ferry', '船'], ['walking', '徒歩'], ['bicycling', '自転車']];
   return options.map(([value, label]) => `<option value="${value}" ${selected === value ? 'selected' : ''}>${label}</option>`).join('');
 }
 function segmentModeMenuOptions(route, from, to) {
   const selected = route?.segmentModes?.[segmentKey(from, to)] || '';
-  const options = [['', '↩', '一日の基本設定'], ['driving', '🚗', '車・レンタカー'], ['taxi', '🚕', 'タクシー'], ['train', '🚆', '電車'], ['bus', '🚌', 'バス'], ['ferry', '⛴️', '船'], ['walking', '🚶', '徒歩'], ['bicycling', '🚲', '自転車']];
+  const options = [['review', '↳', '要確認'], ['', '↩', '一日の基本設定'], ['driving', '🚗', '車・レンタカー'], ['taxi', '🚕', 'タクシー'], ['train', '🚆', '電車'], ['bus', '🚌', 'バス'], ['ferry', '⛴️', '船'], ['walking', '🚶', '徒歩'], ['bicycling', '🚲', '自転車']];
   return options.map(([value, icon, label]) => `<button type="button" class="segment-mode-option ${selected === value ? 'active' : ''}" data-segment-mode-value="${value}"><span>${icon}</span>${label}</button>`).join('');
 }
 
@@ -554,13 +610,14 @@ async function fetchRoadRoute(day, route, requestId) {
   });
   const unrenderedCount = segments.length - roadSegments.length;
   status.textContent = successCount ? `道路経路 ${successCount}区間を取得済み${unrenderedCount ? ` · その他${unrenderedCount}区間は外部地図で確認` : ''}` : '経路を取得できませんでした · Googleマップで確認できます';
-  document.querySelector('#routeMetrics').textContent = successCount ? `${formatRouteDuration(totalDuration)} · ${(totalDistance / 1000).toFixed(1)}km（車・タクシー区間）` : '時間・距離：未取得';
+  document.querySelector('#routeMetrics').textContent = successCount ? `時間の目安 ${formatRouteDuration(totalDuration)} · ${(totalDistance / 1000).toFixed(1)}km（車・タクシー区間）` : '時間・距離：未取得';
   renderTimeline();
 }
 
 function renderMap(day = activeDay) {
   activeDay = day;
   const route = dayRoutes[day] || { mode: '', points: [] };
+  route.legMetrics = {};
   markerLayer.clearLayers();
   routeLayer.clearLayers();
   markerByPointId.clear();
@@ -598,11 +655,19 @@ function renderMap(day = activeDay) {
   fitPoints(route.points);
 }
 
+function departureForDay(day = activeDay) {
+  if (day <= 0) return null;
+  const { lodging } = currentOrPreviousLodging(day - 1);
+  if (!lodging) return null;
+  return { id: `departure-${lodgingDateKey(day)}`, location: lodging.name, title: lodging.name, coordinates: lodging.coordinates || null };
+}
+
 function updateMapOrder(day = activeDay) {
   const route = dayRoutes[day];
   const pointById = new Map(route.points.map(point => [point.id, point]));
   const ordered = schedule.filter(item => item.day === day).map(item => pointById.get(item.id)).filter(Boolean);
-  route.points = ordered;
+  const origin = departureForDay(day);
+  route.points = origin?.coordinates ? [{ id: origin.id, name: origin.location, ...origin.coordinates }, ...ordered] : ordered;
 }
 
 function updateProgress() {
@@ -655,8 +720,17 @@ function focusMapFromAddress(itemId) {
 
 function moveSchedule(from, to) {
   if (from === to || to < 0 || to >= schedule.length || schedule[from]?.locked || schedule[to]?.locked) return;
+  const route = dayRoutes[activeDay];
+  const before = new Set(schedule.filter(item => item.day === activeDay).slice(1).map((item, index) => segmentKey(schedule.filter(entry => entry.day === activeDay)[index], item)));
   const [moved] = schedule.splice(from, 1);
   schedule.splice(to, 0, moved);
+  const items = schedule.filter(item => item.day === activeDay);
+  const after = new Set(items.slice(1).map((item, index) => segmentKey(items[index], item)));
+  route.segmentModes ||= {};
+  Object.keys(route.segmentModes).forEach(key => { if (!after.has(key)) delete route.segmentModes[key]; });
+  after.forEach(key => { if (!before.has(key)) route.segmentModes[key] = 'review'; });
+  route.legMetrics = {};
+  route.roadSegmentCache = {};
   updateMapOrder(activeDay);
   save();
   renderTimeline();
@@ -686,20 +760,21 @@ function travelTimeBetween(previous, current) {
   const fromPoint = findRoutePoint(previous);
   const toPoint = findRoutePoint(current);
   const mode = effectiveSegmentMode(activeRoute, fromPoint || previous, toPoint || current);
+  if (activeRoute?.segmentModes?.[segmentKey(previous, current)] === 'review') return { text: '要確認', minutes: null, distance: '距離 未取得', detail: '移動手段を確認', mode: '' };
   const actualLeg = fromPoint && toPoint ? activeRoute?.legMetrics?.[`${fromPoint.id || fromPoint.name}::${toPoint.id || toPoint.name}`] : null;
-  if (actualLeg) return { text: `移動時間 ${Math.max(1, Math.round(actualLeg.durationSeconds / 60))}分`, minutes: Math.max(1, Math.round(actualLeg.durationSeconds / 60)), distance: `距離 ${(actualLeg.distanceMeters / 1000).toFixed(1)}km`, detail: '実際の道路経路', icon: '↳', mode: actualLeg.mode || mode };
+  if (actualLeg && actualLeg.mode === mode) return { text: `移動時間 目安 ${Math.max(1, Math.round(actualLeg.durationSeconds / 60))}分`, minutes: Math.max(1, Math.round(actualLeg.durationSeconds / 60)), distance: `距離 ${(actualLeg.distanceMeters / 1000).toFixed(1)}km`, detail: '実際の道路経路', icon: '↳', mode: actualLeg.mode || mode };
   const registeredDistance = String(current.meta || '').match(/([\d.]+)\s*km/i);
   const estimatedDistance = routeDistanceBetween(previous, current);
   const distance = Number.isFinite(Number(current.distanceKm)) ? `${current.distanceKm}km` : registeredDistance ? `${registeredDistance[1]}km` : estimatedDistance ? `約${estimatedDistance}km` : '未取得';
   const registered = Number.isFinite(Number(current.travelMinutes)) ? Number(current.travelMinutes) : Number(String(current.duration || '').match(/移動\s*(\d+)分/)?.[1]);
-  if (registered) return { text: `移動時間 ${registered}分`, minutes: registered, distance: `距離 ${distance}`, detail: '', icon: '↳', mode };
+  if (registered) return { text: `移動時間 目安 ${registered}分`, minutes: registered, distance: `距離 目安 ${distance}`, detail: '', icon: '↳', mode };
   const route = dayRoutes[activeDay];
-  if (!mode) return { text: '移動時間 未設定', minutes: null, distance: `距離 ${distance}`, detail: '移動手段を選択', icon: '↳', mode: '' };
+  if (!mode) return { text: '移動時間 未設定', minutes: null, distance: `距離 目安 ${distance}`, detail: '移動手段を選択', icon: '↳', mode: '' };
   const findPoint = item => route.points.find(point => point.id === item.id)
     || route.points.find(point => point.name === item.location || point.name === item.title);
   const from = findPoint(previous);
   const to = findPoint(current);
-  if (!from || !to) return { text: '移動時間 未取得', minutes: null, distance: `距離 ${distance}`, detail: '位置情報が必要です', icon: '↳', mode };
+  if (!from || !to) return { text: '移動時間 未取得', minutes: null, distance: `距離 目安 ${distance}`, detail: '位置情報が必要です', icon: '↳', mode };
   const radians = degrees => degrees * Math.PI / 180;
   const latDistance = radians(to.lat - from.lat);
   const lngDistance = radians(to.lng - from.lng);
@@ -716,7 +791,7 @@ function travelTimeBetween(previous, current) {
     bicycling: { speed: 15, overhead: 3, label: '自転車の目安' }
   }[mode];
   const minutes = Math.max(5, Math.round(((directKm * 1.25 / settings.speed * 60) + settings.overhead) / 5) * 5);
-  return { text: `移動時間 約${minutes}分`, minutes, distance: `距離 ${distance}`, detail: settings.label, icon: '↳', mode };
+  return { text: `移動時間 目安 約${minutes}分`, minutes, distance: `距離 目安 ${distance}`, detail: settings.label, icon: '↳', mode };
 }
 
 function travelModeIcon(mode) {
@@ -734,12 +809,12 @@ function travelStats(travel, mode) {
       bus: { base: 220, perKm: 16 },
       ferry: { base: 500, perKm: 55 }
     }[mode];
-    const fare = Number.isFinite(km) ? `約¥${Math.round((pricing.base + km * pricing.perKm) / 10) * 10}` : '料金未取得';
+    const fare = Number.isFinite(km) ? `目安 ¥${Math.round((pricing.base + km * pricing.perKm) / 10) * 10}` : '料金未取得';
     return [time, fare];
   }
   if (mode === 'taxi') {
     const km = Number(distance.match(/[\d.]+/)?.[0]);
-    const fare = Number.isFinite(km) ? `約¥${Math.max(600, Math.round((600 + km * 300) / 100) * 100).toLocaleString()}` : '料金未取得';
+    const fare = Number.isFinite(km) ? `目安 ¥${Math.max(600, Math.round((600 + km * 300) / 100) * 100).toLocaleString()}` : '料金未取得';
     return [time, distance, fare];
   }
   if (mode === 'driving') return [time, distance];
@@ -791,14 +866,16 @@ function renderTimeline() {
     const originalStart = /^\d{2}:\d{2}$/.test(item.time) ? minutesFromTime(item.time) : 9 * 60;
     const previous = visible[index - 1];
     const travel = previous ? travelTimeBetween(previous.item, item) : null;
-    const start = item.preserveTime ? originalStart : previous && Number.isFinite(travel?.minutes) ? previous.endMinutes + travel.minutes : originalStart;
+    const start = item.locked || item.preserveTime ? originalStart : previous && Number.isFinite(travel?.minutes) ? previous.endMinutes + travel.minutes : originalStart;
     entry.startMinutes = start;
     entry.endMinutes = start + stayTimeMinutes(item);
     entry.startTime = timeFromMinutes(start);
     entry.endTime = timeFromMinutes(entry.endMinutes);
-    item.time = entry.startTime;
+
   });
   timeline.innerHTML = visible.length ? visible.map(({ item, globalIndex, startTime, endTime }, visibleIndex) => { const number = visitNumber(item.id); const previous = visible[visibleIndex - 1]?.item; const next = visible[visibleIndex + 1]?.item; const state = temporalState(item, visible); return `<div class="item ${state === 'current' ? 'current-slot' : state === 'next' ? 'next-slot' : ''}" draggable="${!item.locked}" data-index="${globalIndex}" data-id="${item.id}"><div class="time">${startTime}${state ? `<span class="time-status ${state}">${state === 'current' ? '現在' : '次'}</span>` : ''}</div><div class="visit-number" aria-label="地図番号 ${number || 'なし'}">${number || '–'}</div><div class="item-body"><div class="place-title-row"><button type="button" class="schedule-title-button" data-edit-title-index="${globalIndex}" aria-label="${item.title}を編集">${item.title}</button></div><span class="schedule-time-slot">${startTime}〜${endTime}</span>${item.lodgingLatestTime ? `<span class="lodging-deadline">最終到着 ${item.lodgingLatestTime}</span>` : ''}${scheduleMetaText(item) ? `<span>${scheduleMetaText(item)}</span>` : ''}<div class="item-detail-row">${item.address ? `<button class="address-link" data-item-id="${item.id}" aria-label="地図で${item.address}を表示">📍 ${item.address}</button>` : '<span class="address-missing">位置情報未登録</span>'}</div></div><div class="item-actions"><button class="favorite-btn ${isFavorite(item.id) ? 'active' : ''}" data-schedule-favorite="${globalIndex}" aria-label="お気に入り${isFavorite(item.id) ? 'を解除' : 'に追加'}">♥</button><button class="lock-schedule ${item.locked ? 'active' : ''}" data-index="${globalIndex}" aria-label="${item.locked ? '予定の固定を解除' : '予定を固定'}">${item.locked ? '🔒' : '🔓'}</button><button class="move-btn" data-move="up" data-index="${globalIndex}" data-target="${visible[visibleIndex - 1]?.globalIndex ?? -1}" aria-label="上へ移動" ${!previous || item.locked || previous.locked ? 'disabled' : ''}>↑</button><button class="move-btn" data-move="down" data-index="${globalIndex}" data-target="${visible[visibleIndex + 1]?.globalIndex ?? -1}" aria-label="下へ移動" ${!next || item.locked || next.locked ? 'disabled' : ''}>↓</button><button class="mobile-edit-schedule edit-schedule" data-index="${globalIndex}" aria-label="予定を編集">✎</button>${!item.locked ? `<button class="mobile-remove-schedule remove-schedule" data-index="${globalIndex}" aria-label="予定から外す">🗑</button>` : ''}<button class="action-menu-toggle" data-index="${globalIndex}" aria-label="その他の操作" aria-expanded="false">⋮</button><div class="item-menu hidden"><button class="edit-schedule" data-index="${globalIndex}">予定を編集</button>${!item.locked ? `<button class="remove-schedule" data-index="${globalIndex}">予定から外す</button>` : ''}</div></div></div>`; }).join('') : '<div class="empty-state">この日の予定はまだありません。行きたい場所から追加できます。</div>';
+  const departureOrigin = departureForDay(activeDay);
+  if (departureOrigin) timeline.insertAdjacentHTML('afterbegin', `<div class="ai-origin">出発地：${escapeHTML(departureOrigin.location)}（前日の宿泊先）${departureOrigin.coordinates ? '' : ' · 位置未取得'}</div>`);
   visible.forEach(({ item, globalIndex }, visibleIndex) => {
     if (visibleIndex === 0) return;
     const travel = travelTimeBetween(visible[visibleIndex - 1].item, item);
@@ -807,7 +884,7 @@ function renderTimeline() {
     const arrival = visible[visibleIndex].startTime;
     const googleUrl = segmentGoogleMapsUrl(visible[visibleIndex - 1].item, item);
     const previousItem = visible[visibleIndex - 1].item;
-    const mode = travel.mode || dayRoutes[activeDay]?.mode || '';
+    const mode = travel.mode;
     const key = segmentKey(previousItem, item);
     card?.insertAdjacentHTML('beforebegin', `<div class="travel-segment"><div class="travel-journey"><strong>${departure}出発</strong><span class="travel-arrow">→</span><strong>${arrival}到着</strong></div><div class="segment-mode-control"><button type="button" class="segment-mode-button" data-segment-key="${key}" aria-label="この区間の移動手段を変更" aria-expanded="false">${travelModeIcon(mode)}</button><div class="segment-mode-menu hidden" data-segment-key="${key}">${segmentModeMenuOptions(dayRoutes[activeDay], previousItem, item)}</div><select class="segment-mode-select" data-segment-key="${key}" aria-label="この区間の移動手段">${segmentModeOptions(dayRoutes[activeDay], previousItem, item)}</select></div>${travelStats(travel, mode).map((value, index) => `<strong class="${index ? 'travel-secondary-stat' : 'travel-primary-stat'}">${value}</strong>`).join('')}${googleUrl ? `<a class="segment-navigation" href="${googleUrl}" target="_blank" rel="noopener noreferrer" aria-label="この区間をGoogleマップで表示"><span class="segment-navigation-label">Googleマップで見る</span><span class="segment-navigation-icon" aria-hidden="true">↗</span></a>` : ''}</div>`);
   });
@@ -831,6 +908,13 @@ function renderTimeline() {
     document.querySelectorAll('.segment-mode-button').forEach(candidate => candidate.setAttribute('aria-expanded', 'false'));
     menu.classList.toggle('hidden', !opening);
     button.setAttribute('aria-expanded', String(opening));
+    if (opening) {
+      const availableBelow = window.innerHeight - button.getBoundingClientRect().bottom - 16;
+      const upward = availableBelow < 220;
+      menu.style.top = upward ? 'auto' : '40px';
+      menu.style.bottom = upward ? '40px' : 'auto';
+      menu.style.maxHeight = `${Math.max(100, Math.min(360, upward ? button.getBoundingClientRect().top - 16 : availableBelow))}px`;
+    }
   });
   document.querySelectorAll('.segment-mode-option').forEach(button => button.onclick = event => {
     event.stopPropagation();
@@ -986,7 +1070,9 @@ document.addEventListener('click', event => {
   document.querySelectorAll('.segment-mode-menu').forEach(menu => menu.classList.add('hidden'));
   document.querySelectorAll('.segment-mode-button').forEach(button => button.setAttribute('aria-expanded', 'false'));
 });
+ensurePlannerData();
 importPublishedOkinawaItinerary();
+renderPlannerSettings();
 ensureDayRoutes();
 updateMapOrder(0);
 syncPlaceLibrary();
@@ -1012,11 +1098,13 @@ let replanOriginIndex = null;
 let pendingReplanChanges = [];
 let creatingTrip = false;
 
-function refreshWholeTripView() {
+function refreshWholeTripView(persist = true) {
   activeDay = 0;
   importPublishedOkinawaItinerary();
+  ensurePlannerData();
+  renderPlannerSettings();
   ensureDayRoutes();
-  save();
+  if (persist) save();
   renderTripInfo();
   renderDaysNav();
   renderPlaces();
@@ -1030,6 +1118,8 @@ function switchTrip(id) {
   const record = tripRecords.find(candidate => candidate.id === id);
   if (!record) return;
   activeTripId = record.id;
+  plannerUndo = clone(record.plannerUndo || null);
+  aiProposal = null;
   trip = { ...defaultTrip, ...clone(record.trip) };
   schedule = clone(record.schedule || []);
   wishPlaces = clone(record.wishPlaces || []);
@@ -1055,6 +1145,7 @@ function renderTripList() {
     if (!source) return;
     const copy = clone(source);
     copy.id = `trip-${Date.now()}`;
+    copy.plannerUndo = null;
     copy.trip.name = `${copy.trip.name}（コピー）`;
     copy.updatedAt = new Date().toISOString();
     tripRecords.push(copy);
@@ -1070,6 +1161,7 @@ function renderTripList() {
     if (deletingActive) {
       const next = tripRecords[0];
       activeTripId = next.id;
+      plannerUndo = clone(next.plannerUndo || null);
       trip = clone(next.trip);
       schedule = clone(next.schedule || []);
       wishPlaces = clone(next.wishPlaces || []);
@@ -1100,15 +1192,32 @@ document.querySelector('#newTripBtn').onclick = () => {
 
 function lodgingDateKey(day = activeDay) { return isoDate(tripDates()[day]); }
 function currentOrPreviousLodging(day = activeDay) {
-  trip.lodgings ||= {};
-  const dates = tripDates();
-  const current = trip.lodgings[lodgingDateKey(day)];
-  if (current) return { lodging: current, inherited: false };
-  for (let index = day - 1; index >= 0; index -= 1) {
-    const previous = trip.lodgings[isoDate(dates[index])];
-    if (previous) return { lodging: previous, inherited: true };
-  }
-  return { lodging: null, inherited: false };
+  const date = lodgingDateKey(day);
+  const key = Object.keys(trip.lodgings || {}).filter(key => key <= date).sort().at(-1);
+  const lodging = trip.lodgings?.[key];
+  return { lodging: lodging?.disabled ? null : lodging || null, inherited: Boolean(key && key !== date) };
+}
+
+function syncLodgingSchedules() {
+  tripDates().forEach((date, day) => {
+    const id = `lodging-${isoDate(date)}`;
+    const { lodging, inherited } = currentOrPreviousLodging(day);
+    const existing = schedule.find(item => item.id === id);
+    const route = dayRoutes[day];
+    if (!route) return;
+    const previousPoint = route.points.find(point => point.id === id);
+    if (lodging && !lodging.coordinates && previousPoint && existing?.location === lodging.name && existing?.address === lodging.address) lodging.coordinates = { lat: previousPoint.lat, lng: previousPoint.lng };
+    schedule = schedule.filter(item => item.id !== id);
+    route.points = route.points.filter(point => point.id !== id);
+    if (lodging) {
+      const item = { ...existing, id, day, time: lodging.arrivalTime || '19:00', title: `${lodging.name}へ到着・宿泊`, location: lodging.name, address: lodging.address || '', duration: '60分', stayMinutes: 60, purpose: '宿泊', meta: `${inherited ? '連泊 · ' : ''}${lodging.checkInTime ? `チェックイン ${lodging.checkInTime}以降` : '宿泊先'}`, locked: true, preserveTime: true, lodgingLatestTime: lodging.latestArrivalTime || '' };
+      const last = schedule.reduce((value, entry, index) => entry.day === day ? index : value, -1);
+      schedule.splice(last + 1, 0, item);
+      const point = lodging.coordinates || (existing?.location === lodging.name && existing?.address === lodging.address ? previousPoint : null);
+      if (point) route.points.push({ ...point, id, name: lodging.name });
+    }
+    updateMapOrder(day);
+  });
 }
 function openLodgingSettings() {
   const date = tripDates()[activeDay];
@@ -1120,7 +1229,7 @@ function openLodgingSettings() {
   document.querySelector('#lodgingArrivalInput').value = lodging?.arrivalTime || '19:00';
   document.querySelector('#lodgingLatestInput').value = lodging?.latestArrivalTime || '21:00';
   document.querySelector('#lodgingError').textContent = '';
-  document.querySelector('#removeLodging').disabled = !trip.lodgings?.[lodgingDateKey()];
+  document.querySelector('#removeLodging').disabled = !lodging;
   lodgingModal.classList.remove('hidden');
 }
 document.querySelector('#lodgingSettingsBtn').onclick = openLodgingSettings;
@@ -1128,15 +1237,17 @@ document.querySelector('#closeLodging').onclick = () => lodgingModal.classList.a
 document.querySelector('#removeLodging').onclick = () => {
   const key = lodgingDateKey();
   const itemId = `lodging-${key}`;
-  delete trip.lodgings?.[key];
+  trip.lodgings ||= {};
+  trip.lodgings[key] = { disabled: true };
   schedule = schedule.filter(item => item.id !== itemId);
   const route = dayRoutes[activeDay];
   if (route) route.points = route.points.filter(point => point.id !== itemId);
+  syncLodgingSchedules();
   save();
   lodgingModal.classList.add('hidden');
   renderTimeline();
   renderMap(activeDay);
-  showSaved('この日の宿泊設定を削除しました');
+  showSaved('この日から宿泊設定を解除しました');
 };
 document.querySelector('#saveLodging').onclick = async () => {
   const clean = value => value.trim().replace(/[<>&"]/g, '');
@@ -1157,14 +1268,8 @@ document.querySelector('#saveLodging').onclick = async () => {
   const coordinates = address ? await geocodeAddress(address, name) : null;
   trip.lodgings ||= {};
   trip.lodgings[key] = { name, address, checkInTime, arrivalTime, latestArrivalTime, currency: 'JPY' };
-  const lodgingItem = { id: itemId, day: activeDay, time: arrivalTime, title: `${name}へ到着・宿泊`, location: name, address, duration: '60分', stayMinutes: 60, purpose: '宿泊', meta: checkInTime ? `チェックイン ${checkInTime}以降` : '宿泊先', done: false, locked: true, preserveTime: true, lodgingLatestTime: latestArrivalTime };
-  schedule = schedule.filter(item => item.id !== itemId);
-  const lastDayIndex = schedule.reduce((last, item, index) => item.day === activeDay ? index : last, -1);
-  schedule.splice(lastDayIndex + 1, 0, lodgingItem);
-  const route = dayRoutes[activeDay];
-  route.points = route.points.filter(point => point.id !== itemId);
-  if (coordinates) route.points.push({ id: itemId, name, ...coordinates });
-  updateMapOrder(activeDay);
+  if (coordinates) trip.lodgings[key].coordinates = coordinates;
+  syncLodgingSchedules();
   save();
   button.disabled = false;
   button.textContent = '保存';
@@ -1250,6 +1355,29 @@ function buildReplanProposal() {
     if (nextDay < 0 || nextDay >= tripDates().length) { overflowCount += 1; return; }
     pendingReplanChanges.push({ index, oldTime: item.time, oldDay: item.day, newTime: timeFromMinutes(shifted), newDay: nextDay, title: item.title });
   });
+  const rejectedDays = new Set();
+  const candidateByIndex = new Map(pendingReplanChanges.map(change => [change.index, change]));
+  tripDates().forEach((date, day) => {
+    const lodging = currentOrPreviousLodging(day).lodging;
+    if (!lodging?.latestArrivalTime) return;
+    let end = 0;
+    let previous = null;
+    const entries = schedule.map((item, index) => ({ item, change: candidateByIndex.get(index) }))
+      .filter(({ item, change }) => (change?.newDay ?? item.day) === day);
+    for (const { item, change } of entries) {
+      const start = minutesFromTime(change?.newTime || item.time);
+      const route = dayRoutes[day];
+      const leg = previous && route?.legMetrics?.[segmentKey(previous, item)];
+      const travel = previous ? (leg ? Math.ceil(leg.durationSeconds / 60) : null) : 0;
+      // Unknown travel cannot certify a changed day as meeting a hard arrival deadline.
+      if (previous && travel === null && pendingReplanChanges.some(c => c.oldDay === day || c.newDay === day)) { rejectedDays.add(day); break; }
+      const arrival = Math.max(start, end + (travel || 0));
+      if ((item.locked && arrival > start) || arrival > minutesFromTime(lodging.latestArrivalTime) || (item.purpose !== '宿泊' && arrival + stayTimeMinutes(item) > minutesFromTime(lodging.latestArrivalTime))) { rejectedDays.add(day); break; }
+      end = arrival + stayTimeMinutes(item);
+      previous = item;
+    }
+  });
+  pendingReplanChanges = pendingReplanChanges.filter(change => !rejectedDays.has(change.oldDay) && !rejectedDays.has(change.newDay));
   const isEarly = selectedReplanDelay < 0;
   const adjustment = Math.abs(selectedReplanDelay);
   document.querySelector('#proposalTitle').textContent = `${adjustment}分${isEarly ? '早まった' : '遅れた'}場合の変更案`;
@@ -1260,7 +1388,7 @@ function buildReplanProposal() {
     ? pendingReplanChanges.map(change => `<div class="proposal-change"><b>${change.title}</b><span>${displayDate(tripDates()[change.oldDay])} ${change.oldTime}</span><i>→</i><strong>${displayDate(tripDates()[change.newDay])} ${change.newTime}</strong></div>`).join('')
     : '<div class="proposal-empty">変更対象がありません</div>';
   const recommendation = document.querySelector('#proposalRecommendation');
-  if (isEarly) {
+  if (isEarly && !currentOrPreviousLodging(origin.day).lodging) {
     const candidate = wishPlaces.filter(place => !place.added)
       .sort((a, b) => priorityValue(a.priority) - priorityValue(b.priority) || durationMinutes(a.duration) - durationMinutes(b.duration))[0];
     if (candidate) {
@@ -1270,6 +1398,7 @@ function buildReplanProposal() {
     } else recommendation.classList.add('hidden');
   } else recommendation.classList.add('hidden');
   const notes = [`✓ 選択した${adjustment}分の${isEarly ? '前倒し' : '遅れ'}を反映`];
+  if (rejectedDays.size) notes.push('△ 宿泊の最終到着・固定時刻を守れない日、または移動時間未確認の日は変更案から除外しました');
   if (fixedCount) notes.push(`△ 固定予定 ${fixedCount}件は変更していません`);
   if (overflowCount) notes.push(`△ 旅行期間を越える ${overflowCount}件は変更できません`);
   notes.push('△ 営業時間・交通状況は未確認です');
@@ -1306,6 +1435,7 @@ document.querySelector('#approveBtn').onclick = () => {
       if (point && newRoute && !newRoute.points.some(candidate => candidate.id === item.id)) newRoute.points.push(point);
     }
     item.time = change.newTime;
+    item.preserveTime = true;
     item.day = change.newDay;
   });
   affectedDays.forEach(day => updateMapOrder(day));
@@ -1344,6 +1474,7 @@ document.querySelector('#saveTripEdit').onclick = () => {
   if (creatingTrip) {
     save();
     activeTripId = `trip-${Date.now()}`;
+    plannerUndo = null;
     trip = { name, startDate, endDate, transport: '未設定', currency: 'JPY', lodgings: {} };
     schedule = [];
     wishPlaces = [];
@@ -1367,33 +1498,45 @@ document.querySelector('#saveTripEdit').onclick = () => {
   renderPlaces();
   selectDay(0);
   closeTripEdit();
+  renderPlannerSettings();
   showSaved('旅行情報を変更しました');
 };
 document.querySelector('#editPlacesBtn').onclick = () => { editingPlaces = !editingPlaces; renderPlaces(); };
-document.querySelector('#addPlaceBtn').onclick = () => {
-  document.querySelector('#placeNameInput').value = '';
-  renderPriorityInput(3);
-  document.querySelector('#placeDurationInput').value = '';
-  document.querySelector('#placeEditError').textContent = '';
-  placeEditModal.classList.remove('hidden');
-};
+document.querySelector('#addPlaceBtn').onclick = () => openWishPlaceEditor();
 document.querySelectorAll('#placePriorityInput button').forEach(button => button.onclick = () => renderPriorityInput(Number(button.dataset.value)));
 function closePlaceEdit() { placeEditModal.classList.add('hidden'); }
 document.querySelector('#closePlaceEdit').onclick = closePlaceEdit;
 document.querySelector('#cancelPlaceEdit').onclick = closePlaceEdit;
-document.querySelector('#savePlaceEdit').onclick = () => {
-  const clean = value => value.trim().replace(/[<>&"]/g, '');
-  const name = clean(document.querySelector('#placeNameInput').value);
-  const priority = selectedPlacePriority;
-  const duration = clean(document.querySelector('#placeDurationInput').value) || '未定';
+document.querySelector('#savePlaceEdit').onclick = async () => {
+  const text = id => document.querySelector(id).value.trim().replace(/[<>&"]/g, '');
+  const name = text('#placeNameInput');
   const error = document.querySelector('#placeEditError');
   if (!name) { error.textContent = '場所名を入力してください。'; return; }
-  wishPlaces.push({ id: `place-${Date.now()}`, name, icon: '📍', priority, duration, visitDate: '', added: false });
-  save();
-  renderPlaces();
-  closePlaceEdit();
-  showSaved(`${name}を行きたい場所に追加しました`);
+  const openingTime = text('#placeOpenInput'), closingTime = text('#placeCloseInput'), lastEntryTime = text('#placeLastEntryInput');
+  if (openingTime && closingTime && closingTime <= openingTime) { error.textContent = '閉店は開店より後にしてください（日付をまたぐ営業は未対応）。'; return; }
+  if (lastEntryTime && ((closingTime && lastEntryTime > closingTime) || (openingTime && lastEntryTime < openingTime))) { error.textContent = '最終入場は営業時間内にしてください。'; return; }
+  const feeText = text('#placeFeeInput');
+  if (feeText && (!Number.isInteger(Number(feeText)) || Number(feeText) < 0 || Number(feeText) > 10000000)) { error.textContent = '料金を0〜10000000円の整数で入力してください。'; return; }
+  const currentTripId = activeTripId;
+  const id = editingPlaceId;
+  const existing = wishPlaces.find(place => place.id === id);
+  const address = text('#placeAddressInput');
+  const button = document.querySelector('#savePlaceEdit');
+  button.disabled = true;
+  button.textContent = address && address !== existing?.address ? '位置を検索中…' : '保存中…';
+  try {
+    const needsLookup = address && (address !== existing?.address || !Number.isFinite(existing?.lat));
+    const coordinates = needsLookup ? await geocodeAddress(address, name) : null;
+    if (currentTripId !== activeTripId) return;
+    const place = TripPlanner.migratePlace({ ...existing, id: id || `place-${crypto.randomUUID()}`, name, icon: existing?.icon || '📍', priority: selectedPlacePriority, duration: text('#placeDurationInput') || '未定', address, openingTime, closingTime, lastEntryTime, closedWeekdays: [...document.querySelectorAll('.closed-weekdays input:checked')].map(input => Number(input.value)), category: text('#placeCategoryInput'), environment: text('#placeEnvironmentInput'), feeJPY: feeText ? Number(feeText) : null });
+    if (needsLookup || address !== existing?.address) { delete place.lat; delete place.lng; place.positionUnresolved = true; }
+    if (coordinates) { Object.assign(place, coordinates); place.positionUnresolved = false; }
+    if (existing) wishPlaces[wishPlaces.indexOf(existing)] = place; else wishPlaces.push(place);
+    save(); renderPlaces(); closePlaceEdit();
+    showSaved(needsLookup && !coordinates ? '保存しました（位置未取得・AI作成対象外）' : '場所の情報を保存しました');
+  } finally { button.disabled = false; button.textContent = '保存'; }
 };
+
 function openScheduleEditor(index = null) {
   editingScheduleIndex = Number.isInteger(index) ? index : null;
   const item = editingScheduleIndex === null ? null : schedule[editingScheduleIndex];
@@ -1483,10 +1626,185 @@ document.querySelector('#saveScheduleEdit').onclick = async () => {
   showSaved(message);
 };
 document.querySelector('#backupBtn').onclick = () => {
-  const blob = new Blob([JSON.stringify({ version: 2, trip, schedule, wishPlaces, transportModes: dayRoutes.map(route => route.mode) }, null, 2)], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify({ version: 3, activeTripId, trips: tripRecords.map(record => record.id === activeTripId ? currentTripSnapshot() : record) }, null, 2)], { type: 'application/json' });
   const anchor = document.createElement('a');
   anchor.href = URL.createObjectURL(blob);
   anchor.download = 'tripflow-backup.json';
   anchor.click();
   URL.revokeObjectURL(anchor.href);
+};
+
+function renderVisitCondition(place, index) {
+  const options = [['auto', 'AIにおまかせ'], ['prefer', 'この日に行きたい'], ['exclude', 'この日以外'], ['fixed', '日付固定']];
+  return `<div class="visit-condition"><label>訪問日<select class="wish-rule" data-index="${index}" aria-label="${escapeHTML(place.name)}の訪問条件">${options.map(([value, label]) => `<option value="${value}" ${place.visitRule === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>${place.visitRule !== 'auto' ? `<label>条件の日付<select class="wish-condition-date" data-index="${index}" aria-label="${escapeHTML(place.name)}の条件日"><option value="">選択してください</option>${tripDates().map(date => `<option value="${isoDate(date)}" ${place.conditionDate === isoDate(date) ? 'selected' : ''}>${displayDate(date)}</option>`).join('')}</select></label>` : ''}<div class="planner-place-flags"><label><input type="checkbox" data-planner-flag="mustInclude" data-index="${index}" ${place.mustInclude ? 'checked' : ''}> 必ず入れる</label><label><input type="checkbox" data-planner-flag="plannerExcluded" data-index="${index}" ${place.plannerExcluded ? 'checked' : ''}> 作成対象から外す</label></div></div>`;
+}
+function openWishPlaceEditor(id = null) {
+  editingPlaceId = id;
+  const place = wishPlaces.find(place => place.id === id);
+  document.querySelector('#placeEditModal h2').textContent = place ? '場所の情報を編集' : '行きたい場所を追加';
+  const values = { placeNameInput: 'name', placeDurationInput: 'duration', placeAddressInput: 'address', placeCategoryInput: 'category', placeEnvironmentInput: 'environment', placeOpenInput: 'openingTime', placeCloseInput: 'closingTime', placeLastEntryInput: 'lastEntryTime', placeFeeInput: 'feeJPY' };
+  Object.entries(values).forEach(([id, key]) => { document.getElementById(id).value = place?.[key] ?? ''; });
+  document.querySelectorAll('.closed-weekdays input').forEach(input => { input.checked = (place?.closedWeekdays || []).map(Number).includes(Number(input.value)); });
+  renderPriorityInput(place?.priority || 3);
+  document.querySelector('#placeEditError').textContent = '';
+  document.querySelector('#savePlaceEdit').textContent = '保存';
+  placeEditModal.classList.remove('hidden');
+}
+function plannerInputs(snapshot, preferences) {
+  const dates = TripPlanner.dates(snapshot.trip);
+  return {
+    dates, preferences,
+    places: snapshot.wishPlaces.filter(place => !place.plannerExcluded && !snapshot.schedule.some(item => item.id === place.id && item.locked)),
+    stays: dates.map((date, day) => { const stay = TripPlanner.lodgingAt(snapshot.trip, date); return { day, coordinates: stay?.coordinates || null, arrivalTime: stay?.arrivalTime || null, latestArrivalTime: stay?.latestArrivalTime || null }; }),
+    fixed: snapshot.schedule.filter(item => item.locked).map(item => ({ day: item.day, time: item.time, duration: item.duration }))
+  };
+}
+for (const selector of ['#plannerPace', '#plannerOptimize', '#plannerMode']) {
+  document.querySelector(selector).onchange = () => {
+    trip.plannerPreferences = { pace: document.querySelector('#plannerPace').value, optimize: document.querySelector('#plannerOptimize').value, mode: document.querySelector('#plannerMode').value };
+    save();
+  };
+}
+document.querySelector('#createAIPlan').onclick = async () => {
+  if (aiGenerating) return;
+  const button = document.querySelector('#createAIPlan');
+  const status = document.querySelector('#plannerStatus');
+  if (!wishPlaces.length) { status.textContent = '行きたい場所を追加してください。'; return; }
+  const preferences = { ...trip.plannerPreferences, scope: document.querySelector('#plannerScope').value };
+  const snapshot = planningSnapshot();
+  const tripId = activeTripId;
+  const fingerprint = planningFingerprint();
+  const inputs = plannerInputs(snapshot, preferences);
+  if (inputs.places.length > 80) { status.textContent = '一度に作成できる候補は80か所までです。'; return; }
+  button.disabled = true;
+  aiGenerating = true;
+  status.textContent = 'AIが訪問日と順序を検討しています…';
+  try {
+    const response = await fetch('/api/planner', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(inputs), signal: AbortSignal.timeout(55000) });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'AI案を作成できませんでした。');
+    if (activeTripId !== tripId || planningFingerprint() !== fingerprint) throw new Error('作成中に旅行が変更されました。最新の条件で再作成してください。');
+    aiProposal = TripPlanner.buildProposal({ ...snapshot, preferences }, data.order);
+    aiProposalSnapshot = fingerprint;
+    aiProposalTripId = tripId;
+    document.querySelector('#aiPlanErrors').textContent = aiProposal.errors.join('／');
+    document.querySelector('#adoptAIPlan').disabled = aiProposal.errors.length > 0 || aiProposal.generatedCount === 0;
+    document.querySelector('#aiPlanExcluded').innerHTML = `<h3>入らなかった場所と理由</h3>${aiProposal.excluded.length ? aiProposal.excluded.map(item => `<article class="ai-excluded"><b>${escapeHTML(item.name)}</b><p>${escapeHTML(item.reason)}</p></article>`).join('') : '<p>今回の候補はすべて入りました。</p>'}`;
+    document.querySelector('#aiPlanWarnings').textContent = aiProposal.warnings.join('\n');
+    document.querySelector('#aiPlanDays').innerHTML = aiProposal.days.map((plan, index) => `<button class="day ${index ? '' : 'active'}" data-ai-day="${plan.day}">${displayDate(tripDates()[plan.day])}</button>`).join('');
+    document.querySelectorAll('[data-ai-day]').forEach(day => day.onclick = () => renderAIProposalDay(Number(day.dataset.aiDay)));
+    document.querySelector('#aiPlanModal').classList.remove('hidden');
+    if (aiProposal.days.length) renderAIProposalDay(aiProposal.days[0].day);
+    status.textContent = `旅程案を作成しました（${aiProposal.generatedCount}か所）。まだ採用されていません。`;
+  } catch (error) {
+    status.textContent = error.name === 'TimeoutError' ? 'AIの応答が時間切れになりました。再試行してください。' : error instanceof SyntaxError ? 'AI接続用サーバーが利用できません。Viteを再起動してください。' : error.message || '接続に失敗しました。現在の旅程は変更していません。';
+  } finally { button.disabled = false; aiGenerating = false; }
+};
+async function renderAIProposalDay(day) {
+  if (!aiProposal) return;
+  const plan = aiProposal.days.find(plan => plan.day === day);
+  const source = JSON.parse(aiProposalSnapshot);
+  document.querySelectorAll('[data-ai-day]').forEach(button => button.classList.toggle('active', Number(button.dataset.aiDay) === day));
+  const modeLabels = { driving: '車・レンタカー', taxi: 'タクシー', walking: '徒歩', bicycling: '自転車', train: '電車', bus: 'バス', ferry: '船' };
+  document.querySelector('#aiPlanEntries').innerHTML = `${plan.origin ? `<p class="ai-origin">出発地：${escapeHTML(plan.origin.title)}（前日の宿泊先）</p>` : '<p class="geocode-note">出発地未設定。最初の場所までの移動は含まれません。</p>'}<p class="geocode-note">12:00〜12:45は食事、15:00〜15:15は休憩の仮の枠です。既存予定は動かしません。</p>${plan.entries.map(entry => `<article class="ai-entry">${entry.leg && entry.leg.kind !== 'unknown' ? `<div class="travel-segment">${escapeHTML(entry.departureTime)}出発 → ${escapeHTML(TripPlanner.clock(entry.start))}到着 · ${escapeHTML(modeLabels[entry.leg.mode] || '出発地未設定')} · 移動の目安 ${entry.leg.minutes}分 ${entry.leg.distanceKm === null ? '' : `· 距離の目安 ${entry.leg.distanceKm}km`}${entry.leg.mode === 'taxi' ? ` · 料金の目安 ¥${Math.round(600 + entry.leg.distanceKm * 300).toLocaleString()}` : ''}<small>${escapeHTML(entry.leg.note)}</small></div>` : '<p class="geocode-note">この区間の移動は未確認です（出発地または移動情報が必要です）</p>'}<div class="ai-entry-heading"><strong>${escapeHTML(entry.time)}〜${escapeHTML(TripPlanner.clock(entry.end))}</strong><b>${escapeHTML(entry.title)}</b></div><p>滞在 ${TripPlanner.duration(entry)}分 ${entry.locked ? '· 固定予定' : ''}</p><p>${escapeHTML(entry.reason || '現在の予定を維持')}</p>${entry.lodgingLatestTime ? `<p>宿泊先への最終到着 ${escapeHTML(entry.lodgingLatestTime)}</p>` : ''}${entry.assumptions?.length ? `<p class="geocode-note">未確認・仮設定：${escapeHTML(entry.assumptions.join('／'))}</p>` : ''}</article>`).join('')}`;
+  const sequence = ++aiPreviewSequence;
+  if (!aiPreviewMap) {
+    aiPreviewMap = L.map('aiPlanMap', { scrollWheelZoom: false }).setView([26.36, 127.76], 10);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap contributors', maxZoom: 19 }).addTo(aiPreviewMap);
+    aiPreviewLayers = L.layerGroup().addTo(aiPreviewMap);
+  }
+  aiPreviewLayers.clearLayers();
+  const getPoint = item => item.coordinates || (Number.isFinite(item.lat) ? item : source.dayRoutes.flatMap(route => route.points).find(point => point.id === item.id));
+  const points = [plan.origin, ...plan.entries].filter(Boolean).map(item => ({ item, point: getPoint(item) })).filter(entry => entry.point);
+  points.forEach(({ item, point }, index) => L.marker([point.lat, point.lng], { icon: L.divIcon({ className: '', html: `<div class="map-marker">${index + 1}</div>`, iconSize: [28, 28] }) }).bindTooltip(escapeHTML(item.title || item.name)).addTo(aiPreviewLayers));
+  window.setTimeout(() => {
+    aiPreviewMap.invalidateSize();
+    if (points.length) aiPreviewMap.fitBounds(L.latLngBounds(points.map(({ point }) => [point.lat, point.lng])), { padding: [30, 30], maxZoom: 14 });
+  }, 0);
+  document.querySelector('#aiMapStatus').textContent = '位置情報のある場所を表示。直線は描かず、取得できた道路経路だけ表示します。';
+  // Preview requests are isolated: no writes to the current trip or its route cache.
+  for (let i = 1; i < points.length; i++) {
+    const from = points[i - 1], to = points[i];
+    const leg = to.item.leg;
+    if (!['driving', 'taxi'].includes(leg?.mode)) continue;
+    // Never connect across an intermediate place with missing coordinates.
+    if (plan.entries.indexOf(to.item) > 0 && plan.entries[plan.entries.indexOf(to.item) - 1] !== from.item) continue;
+    try {
+      const response = await fetch(`https://router.project-osrm.org/route/v1/driving/${from.point.lng},${from.point.lat};${to.point.lng},${to.point.lat}?overview=simplified&geometries=geojson&steps=false`, { signal: AbortSignal.timeout(7000) });
+      const data = await response.json();
+      if (sequence !== aiPreviewSequence) return;
+      if (data.code === 'Ok' && data.routes?.[0]?.geometry?.coordinates) L.polyline(data.routes[0].geometry.coordinates.map(([lng, lat]) => [lat, lng]), { color: '#16734f', weight: 4 }).addTo(aiPreviewLayers);
+    } catch { /* Pins and schedule stay available; no invented route. */ }
+  }
+}
+function closeAIPlan() { aiPreviewSequence++; document.querySelector('#aiPlanModal').classList.add('hidden'); }
+document.querySelector('#closeAIPlan').onclick = closeAIPlan;
+document.querySelector('#editAIPlan').onclick = closeAIPlan;
+document.querySelector('#adoptAIPlan').onclick = () => {
+  if (!aiProposal || aiProposal.errors.length || !aiProposal.generatedCount) return;
+  if (activeTripId !== aiProposalTripId || planningFingerprint() !== aiProposalSnapshot) { document.querySelector('#aiPlanErrors').textContent = '旅行が変更されました。最新の条件で再作成してください。'; document.querySelector('#adoptAIPlan').disabled = true; return; }
+  const before = planningSnapshot();
+  const previousUndo = clone(plannerUndo);
+  const nextSchedule = aiProposal.schedule.map(entry => {
+    const existing = schedule.find(item => item.id === entry.id && item.day === entry.day);
+    if (entry.retained && existing) return clone(existing);
+    const { start, end, retained, leg, departureTime, assumptions, reason, coordinates, ...item } = entry;
+    return { ...item, plannerReason: reason || '', plannerAssumptions: assumptions || [] };
+  });
+  const nextRoutes = clone(dayRoutes);
+  aiProposal.targetDays.forEach(day => {
+    const route = nextRoutes[day];
+    if (!route.mode) route.mode = trip.plannerPreferences.mode || 'walking';
+    const existingModes = route.segmentModes || {};
+    const currentItems = schedule.filter(item => item.day === day);
+    const oldKeys = new Set(currentItems.slice(1).map((item, index) => segmentKey(currentItems[index], item)));
+    const nextItems = nextSchedule.filter(item => item.day === day);
+    route.segmentModes = Object.fromEntries(nextItems.slice(1).map((item, index) => { const key = segmentKey(nextItems[index], item); return [key, oldKeys.has(key) ? existingModes[key] || '' : 'review']; }));
+    route.legMetrics = {};
+    route.roadSegmentCache = {};
+    for (const item of nextSchedule.filter(item => item.day === day)) {
+      const place = wishPlaces.find(place => place.id === item.id);
+      if (Number.isFinite(place?.lat) && !route.points.some(point => point.id === item.id)) route.points.push({ id: item.id, name: place.name, lat: place.lat, lng: place.lng });
+    }
+  });
+  const nextPlaces = wishPlaces.map(place => {
+    const item = nextSchedule.find(item => item.id === place.id);
+    return { ...place, added: Boolean(item), visitDate: item ? isoDate(tripDates()[item.day]) : '' };
+  });
+  plannerUndo = before;
+  schedule = nextSchedule;
+  dayRoutes = nextRoutes;
+  wishPlaces = nextPlaces;
+  try {
+    aiProposal.targetDays.forEach(day => updateMapOrder(day));
+    commitPlannerState();
+  } catch {
+    ({ trip, schedule, dayRoutes, wishPlaces, placeLibrary } = before);
+    plannerUndo = previousUndo;
+    document.querySelector('#aiPlanErrors').textContent = '保存できなかったため採用を取り消しました。空き容量を確認してください。';
+    return;
+  }
+  closeAIPlan();
+  aiProposal = null;
+  refreshWholeTripView(false);
+  document.querySelector('#plannerStatus').textContent = '旅程案を採用しました。移動手段が要確認の区間を確認してください。';
+  showSaved('旅程案を採用しました。採用前の旅程へ戻せます');
+};
+document.querySelector('#undoAIPlan').onclick = () => {
+  if (!plannerUndo) return;
+  if (!window.confirm('採用後の手動編集も含めて、直前のAI案を採用する前へ戻しますか？')) return;
+  const restored = clone(plannerUndo);
+  const previous = planningSnapshot();
+  const undo = plannerUndo;
+  ({ trip, schedule, wishPlaces, dayRoutes, placeLibrary } = restored);
+  plannerUndo = null;
+  try { commitPlannerState(); } catch {
+    ({ trip, schedule, wishPlaces, dayRoutes, placeLibrary } = previous);
+    plannerUndo = undo;
+    showSaved('保存できなかったため復元を取り消しました'); return;
+  }
+  aiProposal = null;
+  refreshWholeTripView(false);
+  document.querySelector('#plannerStatus').textContent = '採用前の旅程へ戻しました。';
+  showSaved('採用前の旅程へ戻しました');
 };
