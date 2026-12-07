@@ -13,7 +13,8 @@ vm.runInContext(`let activeDay=0; let trip={startDate:'2026-12-03',endDate:'2026
 assert.equal(vm.runInContext('currentOrPreviousLodging(1).lodging.name',ctx),'A');
 vm.runInContext('syncLodgingSchedules();syncLodgingSchedules()',ctx);
 assert.equal(vm.runInContext('schedule.length',ctx),3);
-assert.equal(vm.runInContext('schedule.find(i=>i.day===1).locked && schedule.find(i=>i.day===1).location',ctx),'A');
+assert.equal(vm.runInContext('schedule.find(i=>i.day===1).location',ctx),'A');
+assert.equal(vm.runInContext('schedule.find(i=>i.day===1).locked',ctx),false);
 assert.equal(vm.runInContext('schedule.find(i=>i.day===2).location',ctx),'B');
 vm.runInContext("trip.lodgings['2026-12-04']={disabled:true};syncLodgingSchedules()",ctx);
 assert.equal(vm.runInContext('schedule.length',ctx),2);
